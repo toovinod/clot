@@ -1,0 +1,141 @@
+namespace clot
+
+// Commands replicated through Raft and persisted in the WAL.
+@derive(Eq, Show)
+pub enum Command {
+    Set { key: str, value: str },
+    Del { key: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum CodecError {
+    Truncated,
+    InvalidTag,
+    InvalidUtf8,
+}
+
+// Binary layout for a Command:
+//   Set: [tag=1: u8] [key_len: u32 LE] [key bytes] [val_len: u32 LE] [val bytes]
+//   Del: [tag=2: u8] [key_len: u32 LE] [key bytes]
+pub fn encode_command(cmd: Command, mut out: std.bytes.Bytes) {
+    match cmd {
+        .Set { key, value } => {
+            out.push_byte(1u8)
+            out.push_u32_le(key.len().to_u32())
+            out.push_str(key)
+            out.push_u32_le(value.len().to_u32())
+            out.push_str(value)
+        }
+        .Del { key } => {
+            out.push_byte(2u8)
+            out.push_u32_le(key.len().to_u32())
+            out.push_str(key)
+        }
+    }
+}
+
+pub fn read_u32_le(data: [u8], at: u64) -> u32 fails { CodecError } {
+    if at + 4 > data.len {
+        fail .Truncated
+    }
+    let b0 = data[at].to_u32()
+    let b1 = data[at + 1].to_u32()
+    let b2 = data[at + 2].to_u32()
+    let b3 = data[at + 3].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+pub fn read_u64_le(data: [u8], at: u64) -> u64 fails { CodecError } {
+    if at + 8 > data.len {
+        fail .Truncated
+    }
+    let lo = read_u32_le(data, at)?.to_u64()
+    let hi = read_u32_le(data, at + 4)?.to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn read_str_field(data: [u8], at: u64) -> (str, u64) fails { CodecError } {
+    let n = read_u32_le(data, at)?.to_u64()
+    let start = at + 4
+    let end = start + n
+    if end > data.len {
+        fail .Truncated
+    }
+    let text = try {
+        std.text.from_utf8_slice(data[start..end])?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+    (move text, end)
+}
+
+pub fn decode_command(data: [u8]) -> Command fails { CodecError } {
+    if data.len == 0 {
+        fail .Truncated
+    }
+    let tag = data[0]
+    if tag == 1u8 {
+        let (key, next) = read_str_field(data, 1)?
+        let (value, end) = read_str_field(data, next)?
+        if end != data.len {
+            fail .Truncated
+        }
+        .Set { key: move key, value: move value }
+    } else if tag == 2u8 {
+        let (key, end) = read_str_field(data, 1)?
+        if end != data.len {
+            fail .Truncated
+        }
+        .Del { key: move key }
+    } else {
+        fail .InvalidTag
+    }
+}
+
+pub fn clone_command(cmd: Command) -> Command {
+    match cmd {
+        .Set { key, value } => .Set { key: key.clone(), value: value.clone() }
+        .Del { key } => .Del { key: key.clone() }
+    }
+}
+
+// Replicated key-value state machine applied in log order.
+pub struct KvStore {
+    priv entries: Map<str, str>,
+}
+
+pub fn KvStore.new() -> KvStore {
+    KvStore { entries: Map.new() }
+}
+
+pub fn KvStore.apply(mut s: KvStore, cmd: Command) {
+    match cmd {
+        .Set { key, value } => {
+            s.entries.insert(key.clone(), value.clone())
+        }
+        .Del { key } => {
+            let _ = s.entries.remove(key)
+        }
+    }
+}
+
+pub fn KvStore.get_view(s: KvStore, key: str) -> Option<view str> {
+    s.entries.get_view(key)
+}
+
+pub fn KvStore.get_cloned(s: KvStore, key: str) -> Option<str> {
+    s.entries.lookup(key)
+}
+
+pub fn KvStore.len(s: KvStore) -> u64 {
+    s.entries.len()
+}
+
+pub fn KvStore.keys_sorted(s: KvStore) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in s.entries.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    move keys
+}

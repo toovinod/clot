@@ -1,0 +1,239 @@
+namespace clot
+
+test "command binary codec round-trip" {
+    let buf = std.bytes.Bytes.new()
+    encode_command(.Set { key: "user:1", value: "ada" }, mut buf)
+    let decoded = decode_command(buf.view_of())?
+    assert decoded == .Set { key: "user:1", value: "ada" }
+
+    let buf2 = std.bytes.Bytes.new()
+    encode_command(.Del { key: "user:1" }, mut buf2)
+    let decoded2 = decode_command(buf2.view_of())?
+    assert decoded2 == .Del { key: "user:1" }
+}
+
+test "wal recovers cleanly from a torn power-loss write" {
+    provide { std.sys.MemFs } {
+        let path = "test_torn.wal"
+        append_wal_entry(path, WalEntry {
+            index: 1,
+            term: 1,
+            cmd: .Set { key: "alpha", value: "100" },
+        })?
+        append_wal_entry(path, WalEntry {
+            index: 2,
+            term: 1,
+            cmd: .Set { key: "beta", value: "200" },
+        })?
+
+        // Simulate a power cut halfway through writing entry 3 by appending garbage/partial frame.
+        let raw = std.sys.Fs.read(path)?
+        let valid_len = raw.len()
+        let buf = std.bytes.Bytes.from_vec(move raw)
+        encode_wal_frame(WalEntry {
+            index: 3,
+            term: 1,
+            cmd: .Set { key: "gamma", value: "300" },
+        }, mut buf)
+        let full = std.bytes.Bytes.into_vec(move buf)
+        // Cut off the last 7 bytes (power cut mid-flush!)
+        let torn = full.slice(0, full.len() - 7)
+        std.sys.Fs.write(path, torn)?
+
+        // Recovery must restore entries 1 and 2, discard the torn tail, and repair the file.
+        let report = load_and_repair_wal(path)?
+        assert report.entries.len() == 2
+        assert report.valid_bytes == valid_len
+        assert report.discarded_bytes > 0
+        assert report.entries[0].cmd == .Set { key: "alpha", value: "100" }
+        assert report.entries[1].cmd == .Set { key: "beta", value: "200" }
+
+        // After repair, reloading has zero discarded bytes.
+        let clean_report = load_and_repair_wal(path)?
+        assert clean_report.entries.len() == 2
+        assert clean_report.discarded_bytes == 0
+    }
+}
+
+test "wal crc32c catches bit-flip corruption" {
+    let buf = std.bytes.Bytes.new()
+    encode_wal_frame(WalEntry {
+        index: 1,
+        term: 1,
+        cmd: .Set { key: "safe", value: "yes" },
+    }, mut buf)
+    encode_wal_frame(WalEntry {
+        index: 2,
+        term: 1,
+        cmd: .Set { key: "corrupt", value: "no" },
+    }, mut buf)
+
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    // Flip a bit inside the second frame's payload
+    let flip_pos = bytes.len() - 6
+    bytes[flip_pos] = bytes[flip_pos] ^ 0xFFu8
+
+    let report = recover_wal_bytes(bytes.view_of())
+    assert report.entries.len() == 1
+    assert report.entries[0].index == 1
+    assert report.discarded_bytes > 0
+}
+
+test "raft 3-node election and kv replication" {
+    let sim = ClusterSim.new(3, 42, SimConfig.clean())
+    sim.step_checked(40)?
+
+    let .Some(leader) = sim.find_leader() else {
+        assert false
+        return
+    }
+
+    let idx1 = sim.propose_to(leader, .Set { key: "lang", value: "blood" })
+    let idx2 = sim.propose_to(leader, .Set { key: "engine", value: "clot" })
+    let idx3 = sim.propose_to(leader, .Del { key: "lang" })
+    assert idx1 == .Some(1)
+    assert idx2 == .Some(2)
+    assert idx3 == .Some(3)
+
+    sim.step_checked(25)?
+
+    let i: u64 = 0
+    while i < 3 {
+        assert sim.nodes[i].commit_index == 3
+        assert sim.nodes[i].kv.get_cloned("engine") == .Some("clot")
+        assert sim.nodes[i].kv.get_cloned("lang") == .None
+        i += 1
+    }
+}
+
+test "raft leader crash failover and wal recovery" {
+    provide { std.sys.MemFs } {
+        let sim = ClusterSim.new(3, 7, SimConfig.clean())
+        sim.step_checked(40)?
+
+        let .Some(leader1) = sim.find_leader() else {
+            assert false
+            return
+        }
+        let _ = sim.propose_to(leader1, .Set { key: "k1", value: "before_crash" })
+        sim.step_checked(20)?
+
+        // Crash the leader (persists its WAL to MemFs and goes offline)
+        sim.crash_node(leader1)?
+        sim.step_checked(50)?
+
+        // A new leader must be elected among the 2 surviving nodes
+        let .Some(leader2) = sim.find_leader() else {
+            assert false
+            return
+        }
+        assert leader2 != leader1
+
+        let _ = sim.propose_to(leader2, .Set { key: "k2", value: "after_failover" })
+        sim.step_checked(25)?
+
+        // Restart the old leader from its WAL and let it catch up
+        sim.restart_node(leader1)?
+        sim.step_checked(30)?
+
+        let i: u64 = 0
+        while i < 3 {
+            assert sim.nodes[i].kv.get_cloned("k1") == .Some("before_crash")
+            assert sim.nodes[i].kv.get_cloned("k2") == .Some("after_failover")
+            i += 1
+        }
+    }
+}
+
+test "raft network partition prevents split-brain and rolls back minority" {
+    let sim = ClusterSim.new(5, 99, SimConfig.clean())
+    sim.step_checked(40)?
+
+    let .Some(old_leader) = sim.find_leader() else {
+        assert false
+        return
+    }
+    let _ = sim.propose_to(old_leader, .Set { key: "committed", value: "v1" })
+    sim.step_checked(20)?
+
+    // Partition old_leader into its own minority group (1 node vs 4 nodes)
+    sim.isolate(old_leader)
+
+    // Write to the isolated minority leader — must NEVER commit!
+    let _ = sim.propose_to(old_leader, .Set { key: "ghost", value: "uncommitted" })
+    sim.step_checked(60)?
+    assert sim.nodes[old_leader].commit_index == 1
+
+    // Meanwhile, the 4-node majority elects a new leader and commits a real write
+    let new_leader: Option<u64> = .None
+    let n: u64 = 0
+    while n < 5 {
+        if n != old_leader && sim.nodes[n].role == .Leader {
+            new_leader = .Some(n)
+        }
+        n += 1
+    }
+    let .Some(maj_leader) = new_leader else {
+        assert false
+        return
+    }
+    let _ = sim.propose_to(maj_leader, .Set { key: "committed", value: "v2" })
+    sim.step_checked(30)?
+
+    // Heal the partition: old_leader must step down, drop "ghost", and converge to "v2"
+    sim.heal_all()
+    sim.step_checked(40)?
+
+    let i: u64 = 0
+    while i < 5 {
+        assert sim.nodes[i].kv.get_cloned("committed") == .Some("v2")
+        assert sim.nodes[i].kv.get_cloned("ghost") == .None
+        i += 1
+    }
+}
+
+test "multi-seed deterministic chaos stress test preserves all invariants" {
+    provide { std.sys.MemFs } {
+        let seeds: Vec<u64> = [101, 202, 303, 404, 505]
+        for seed in seeds {
+            let sim = ClusterSim.new(5, seed, SimConfig.chaotic())
+            sim.step_checked(60)?
+
+            if sim.find_leader() is .Some(l) {
+                let _ = sim.propose_to(l, .Set { key: "seed", value: "$seed" })
+                let _ = sim.propose_to(l, .Set { key: "phase", value: "1" })
+            }
+            sim.step_checked(40)?
+
+            // Isolate whoever is currently leading + crash another node
+            if sim.find_leader() is .Some(l2) {
+                sim.isolate(l2)
+                let victim = (l2 + 1) % 5
+                sim.crash_node(victim)?
+                sim.step_checked(60)?
+
+                if sim.find_leader() is .Some(l3) {
+                    let _ = sim.propose_to(l3, .Set { key: "phase", value: "2" })
+                }
+                sim.step_checked(40)?
+
+                // Heal partition and reboot crashed node
+                sim.heal_all()
+                sim.restart_node(victim)?
+                sim.step_checked(80)?
+            }
+
+            // Under clean network, all 5 nodes must converge cleanly
+            sim.config = SimConfig.clean()
+            sim.step_checked(50)?
+
+            let leader_commit = sim.nodes[0].commit_index
+            let i: u64 = 1
+            while i < 5 {
+                assert sim.nodes[i].commit_index == leader_commit
+                assert sim.nodes[i].kv.len() == sim.nodes[0].kv.len()
+                i += 1
+            }
+        }
+    }
+}

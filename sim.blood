@@ -1,0 +1,320 @@
+namespace clot
+
+// Deterministic xorshift64* PRNG so every chaos simulation is 100% reproducible by seed.
+@derive(Copy)
+pub struct Rng {
+    priv state: u64,
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    let s = if seed == 0 { 0x9E3779B97F4A7C15u64 } else { seed }
+    Rng { state: s }
+}
+
+@overflow(wrap)
+pub fn Rng.next_u64(mut r: Rng) -> u64 {
+    let x = r.state
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    r.state = x
+    x * 0x2545F4914F6CDD1Du64
+}
+
+pub fn Rng.range(mut r: Rng, bound: u64) -> u64 {
+    if bound == 0 {
+        0
+    } else {
+        r.next_u64() % bound
+    }
+}
+
+@derive(Copy)
+pub struct SimConfig {
+    pub drop_percent: u64,
+    pub dup_percent: u64,
+    pub max_delay: u64,
+}
+
+pub fn SimConfig.clean() -> SimConfig {
+    SimConfig { drop_percent: 0, dup_percent: 0, max_delay: 1 }
+}
+
+pub fn SimConfig.chaotic() -> SimConfig {
+    SimConfig { drop_percent: 15, dup_percent: 5, max_delay: 3 }
+}
+
+pub struct InFlight {
+    pub deliver_at: u64,
+    pub env: Envelope,
+}
+
+@derive(Copy, Eq, Show)
+pub enum InvariantViolation {
+    SplitBrain { term: u64, leader_a: u64, leader_b: u64 },
+    LogMismatch { node_a: u64, node_b: u64, index: u64 },
+    CommitDivergence { node_a: u64, node_b: u64, index: u64 },
+}
+
+// Deterministic multi-node Raft cluster simulator.
+// Supports packet drops, duplication, delays, network partitions, and crash/restart with WAL.
+pub struct ClusterSim {
+    pub nodes: Vec<RaftNode>,
+    pub alive: Vec<bool>,
+    pub group: Vec<u64>,
+    pub now: u64,
+    pub rng: Rng,
+    pub config: SimConfig,
+    pub in_flight: Vec<InFlight>,
+    pub leaders_seen: Map<u64, u64>,
+    pub dropped_count: u64,
+    pub delivered_count: u64,
+}
+
+pub fn ClusterSim.new(node_count: u64, seed: u64, config: SimConfig) -> ClusterSim {
+    let rng = Rng.new(seed)
+    let nodes: Vec<RaftNode> = []
+    let alive: Vec<bool> = []
+    let group: Vec<u64> = []
+
+    let id: u64 = 0
+    while id < node_count {
+        let peers: Vec<u64> = []
+        let p: u64 = 0
+        while p < node_count {
+            if p != id {
+                peers.push(p)
+            }
+            p += 1
+        }
+        // Staggered randomized election timeouts (6..15 ticks) prevent constant split votes.
+        let timeout = 6 + rng.range(10)
+        nodes.push(RaftNode.new(id, move peers, timeout))
+        alive.push(true)
+        group.push(0)
+        id += 1
+    }
+
+    ClusterSim {
+        nodes: move nodes,
+        alive: move alive,
+        group: move group,
+        now: 0,
+        rng,
+        config,
+        in_flight: [],
+        leaders_seen: Map.new(),
+        dropped_count: 0,
+        delivered_count: 0,
+    }
+}
+
+pub fn ClusterSim.can_communicate(sim: ClusterSim, a: u64, b: u64) -> bool {
+    sim.alive[a] && sim.alive[b] && sim.group[a] == sim.group[b]
+}
+
+// Put `node_id` into an isolated network partition group.
+pub fn ClusterSim.isolate(mut sim: ClusterSim, node_id: u64) {
+    sim.group[node_id] = 1
+}
+
+// Heal all network partitions back to group 0.
+pub fn ClusterSim.heal_all(mut sim: ClusterSim) {
+    let i: u64 = 0
+    while i < sim.group.len() {
+        sim.group[i] = 0
+        i += 1
+    }
+}
+
+// Persist a node's WAL to Fs and mark it crashed (offline).
+pub fn ClusterSim.crash_node(mut sim: ClusterSim, node_id: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wal_path = "wal_node_${node_id}.log"
+    let entries = sim.nodes[node_id].to_wal_entries()
+    save_wal(wal_path, entries.view_of())?
+    sim.alive[node_id] = false
+}
+
+// Reboot a crashed node from its persisted WAL, wiping all volatile state.
+pub fn ClusterSim.restart_node(mut sim: ClusterSim, node_id: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wal_path = "wal_node_${node_id}.log"
+    let report = load_and_repair_wal(wal_path)?
+    let peers: Vec<u64> = []
+    let p: u64 = 0
+    while p < sim.nodes.len() {
+        if p != node_id {
+            peers.push(p)
+        }
+        p += 1
+    }
+    let term = sim.nodes[node_id].current_term
+    let voted = sim.nodes[node_id].voted_for
+    let timeout = 6 + sim.rng.range(10)
+    sim.nodes[node_id] = RaftNode.recover(
+        node_id,
+        move peers,
+        timeout,
+        term,
+        voted,
+        report.entries.view_of(),
+    )
+    sim.alive[node_id] = true
+}
+
+priv fn ClusterSim.enqueue_outbox(mut sim: ClusterSim, node_id: u64) {
+    let msgs = sim.nodes[node_id].take_outbox()
+    for env in move msgs {
+        if !sim.can_communicate(env.from, env.to) {
+            sim.dropped_count += 1
+            continue
+        }
+        if sim.config.drop_percent > 0 && sim.rng.range(100) < sim.config.drop_percent {
+            sim.dropped_count += 1
+            continue
+        }
+        let delay = 1 + sim.rng.range(sim.config.max_delay)
+        if sim.config.dup_percent > 0 && sim.rng.range(100) < sim.config.dup_percent {
+            let extra_delay = delay + 1 + sim.rng.range(sim.config.max_delay)
+            sim.in_flight.push(InFlight {
+                deliver_at: sim.now + extra_delay,
+                env: clone_envelope(env),
+            })
+        }
+        sim.in_flight.push(InFlight {
+            deliver_at: sim.now + delay,
+            env: move env,
+        })
+    }
+}
+
+// Advance the entire simulated cluster by one logical tick.
+pub fn ClusterSim.tick_once(mut sim: ClusterSim) {
+    sim.now += 1
+
+    // 1. Tick all live nodes and collect their outbound RPCs.
+    let i: u64 = 0
+    while i < sim.nodes.len() {
+        if sim.alive[i] {
+            sim.nodes[i].tick()
+            sim.enqueue_outbox(i)
+        }
+        i += 1
+    }
+
+    // 2. Deliver any in-flight messages scheduled for `now` (or earlier).
+    let pending = std.mem.take(mut sim.in_flight)
+    let remaining: Vec<InFlight> = []
+    let ready: Vec<Envelope> = []
+    for item in move pending {
+        if item.deliver_at <= sim.now {
+            ready.push(move item.env)
+        } else {
+            remaining.push(move item)
+        }
+    }
+    sim.in_flight = move remaining
+
+    for env in move ready {
+        let to = env.to
+        if sim.can_communicate(env.from, to) {
+            sim.delivered_count += 1
+            sim.nodes[to].step(env)
+            sim.enqueue_outbox(to)
+        } else {
+            sim.dropped_count += 1
+        }
+    }
+}
+
+// Find any currently alive leader (returns its node ID, or .None).
+pub fn ClusterSim.find_leader(sim: ClusterSim) -> Option<u64> {
+    let best_term: u64 = 0
+    let best_id: Option<u64> = .None
+    let i: u64 = 0
+    while i < sim.nodes.len() {
+        if sim.alive[i] && sim.nodes[i].role == .Leader {
+            if best_id.is_none() || sim.nodes[i].current_term >= best_term {
+                best_term = sim.nodes[i].current_term
+                best_id = .Some(i)
+            }
+        }
+        i += 1
+    }
+    best_id
+}
+
+// Propose a command to a specific node (typically the current leader).
+pub fn ClusterSim.propose_to(mut sim: ClusterSim, node_id: u64, move cmd: Command) -> Option<u64> {
+    if !sim.alive[node_id] {
+        return .None
+    }
+    let res = sim.nodes[node_id].propose(move cmd)
+    sim.enqueue_outbox(node_id)
+    res
+}
+
+// Verify all 3 core Raft safety invariants across the entire cluster.
+pub fn ClusterSim.check_invariants(mut sim: ClusterSim) fails { InvariantViolation } {
+    // 1. Election Safety: at most one leader can ever be elected in a given term.
+    let i: u64 = 0
+    while i < sim.nodes.len() {
+        if sim.alive[i] && sim.nodes[i].role == .Leader {
+            let t = sim.nodes[i].current_term
+            if sim.leaders_seen.lookup(t) is .Some(prev_leader) {
+                if prev_leader != i {
+                    fail .SplitBrain { term: t, leader_a: prev_leader, leader_b: i }
+                }
+            } else {
+                sim.leaders_seen.insert(t, i)
+            }
+        }
+        i += 1
+    }
+
+    // 2. Log Matching & 3. State Machine Safety across all node pairs.
+    let a: u64 = 0
+    while a < sim.nodes.len() {
+        let b = a + 1
+        while b < sim.nodes.len() {
+            let min_len = std.num.min(sim.nodes[a].log.len(), sim.nodes[b].log.len())
+            let k: u64 = 0
+            while k < min_len {
+                if sim.nodes[a].log[k].term == sim.nodes[b].log[k].term {
+                    if sim.nodes[a].log[k] != sim.nodes[b].log[k] {
+                        fail .LogMismatch { node_a: a, node_b: b, index: k + 1 }
+                    }
+                    // If term matches at k, all prior entries 0..k must match too.
+                    let p: u64 = 0
+                    while p < k {
+                        if sim.nodes[a].log[p] != sim.nodes[b].log[p] {
+                            fail .LogMismatch { node_a: a, node_b: b, index: p + 1 }
+                        }
+                        p += 1
+                    }
+                }
+                k += 1
+            }
+
+            let min_commit = std.num.min(sim.nodes[a].commit_index, sim.nodes[b].commit_index)
+            let c: u64 = 0
+            while c < min_commit {
+                if sim.nodes[a].log[c] != sim.nodes[b].log[c] {
+                    fail .CommitDivergence { node_a: a, node_b: b, index: c + 1 }
+                }
+                c += 1
+            }
+            b += 1
+        }
+        a += 1
+    }
+}
+
+// Run `ticks` steps while checking Raft invariants after every single tick.
+pub fn ClusterSim.step_checked(mut sim: ClusterSim, ticks: u64) fails { InvariantViolation } {
+    let t: u64 = 0
+    while t < ticks {
+        sim.tick_once()
+        sim.check_invariants()?
+        t += 1
+    }
+}

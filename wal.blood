@@ -1,0 +1,125 @@
+namespace clot
+
+// Magic header "CLOT" in little-endian u32: 0x544F4C43
+pub const WAL_MAGIC: u32 = 0x544F4C43u32
+
+// Fixed header size: magic (4) + index (8) + term (8) + payload_len (4) = 24 bytes
+pub const WAL_HEADER_LEN: u64 = 24u64
+pub const WAL_CRC_LEN: u64 = 4u64
+
+@derive(Eq, Show)
+pub struct WalEntry {
+    pub index: u64,
+    pub term: u64,
+    pub cmd: Command,
+}
+
+pub struct RecoveryReport {
+    pub entries: Vec<WalEntry>,
+    pub valid_bytes: u64,
+    pub discarded_bytes: u64,
+}
+
+// Frame layout on disk:
+//   [magic: u32 LE] [index: u64 LE] [term: u64 LE] [payload_len: u32 LE]
+//   [payload: payload_len bytes] [crc32c: u32 LE]
+// The CRC32C covers everything from magic through the end of payload.
+pub fn encode_wal_frame(entry: WalEntry, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    let payload = std.bytes.Bytes.new()
+    encode_command(entry.cmd, mut payload)
+
+    out.push_u32_le(WAL_MAGIC)
+    out.push_u64_le(entry.index)
+    out.push_u64_le(entry.term)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload.view_of())
+
+    let frame_slice = out.view_of()[start..out.len()]
+    let checksum = std.hash.crc32c(frame_slice)
+    out.push_u32_le(checksum)
+}
+
+// Decode as many valid frames as possible from raw WAL bytes.
+// If the tail is truncated (power loss mid-write) or has a bad CRC32C,
+// recovery stops cleanly at the last valid frame boundary.
+pub fn recover_wal_bytes(raw: [u8]) -> RecoveryReport {
+    let entries: Vec<WalEntry> = []
+    let pos: u64 = 0
+
+    while pos < raw.len {
+        if pos + WAL_HEADER_LEN + WAL_CRC_LEN > raw.len {
+            break
+        }
+        let magic = read_u32_le(raw, pos) ?? 0u32
+        if magic != WAL_MAGIC {
+            break
+        }
+        let index = read_u64_le(raw, pos + 4) ?? 0u64
+        let term = read_u64_le(raw, pos + 12) ?? 0u64
+        let payload_len = (read_u32_le(raw, pos + 20) ?? 0u32).to_u64()
+        let frame_body_end = pos + WAL_HEADER_LEN + payload_len
+        let frame_end = frame_body_end + WAL_CRC_LEN
+        if frame_end > raw.len {
+            break
+        }
+
+        let expected_crc = read_u32_le(raw, frame_body_end) ?? 0u32
+        let actual_crc = std.hash.crc32c(raw[pos..frame_body_end])
+        if actual_crc != expected_crc {
+            break
+        }
+
+        let payload_slice = raw[(pos + WAL_HEADER_LEN)..frame_body_end]
+        let decoded = try {
+            decode_command(payload_slice)?
+        } catch {
+            CodecError.Truncated | CodecError.InvalidTag | CodecError.InvalidUtf8 => break
+        }
+
+        entries.push(WalEntry { index, term, cmd: move decoded })
+        pos = frame_end
+    }
+
+    RecoveryReport {
+        entries: move entries,
+        valid_bytes: pos,
+        discarded_bytes: raw.len - pos,
+    }
+}
+
+// Persist an entire list of WAL entries atomically through std.sys.Fs.
+// Works identically on real disk (Host) and in-memory tests (MemFs).
+pub fn save_wal(path: str, entries: [WalEntry]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    for e in entries {
+        encode_wal_frame(e, mut buf)
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move buf))?
+}
+
+// Append a single entry to an existing WAL file (creating it if absent).
+pub fn append_wal_entry(path: str, entry: WalEntry) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existing = if std.sys.Fs.exists(path)? {
+        std.sys.Fs.read(path)?
+    } else {
+        []
+    }
+    let buf = std.bytes.Bytes.from_vec(move existing)
+    encode_wal_frame(entry, mut buf)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move buf))?
+}
+
+// Load and recover a WAL file, repairing any torn tail by rewriting the clean prefix.
+pub fn load_and_repair_wal(path: str) -> RecoveryReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return RecoveryReport { entries: [], valid_bytes: 0, discarded_bytes: 0 }
+    }
+    let raw = std.sys.Fs.read(path)?
+    let report = recover_wal_bytes(raw.view_of())
+    if report.discarded_bytes > 0 {
+        let clean = raw.slice(0, report.valid_bytes)
+        std.sys.Fs.write(path, clean)?
+    }
+    move report
+}

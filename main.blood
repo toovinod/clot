@@ -1,0 +1,125 @@
+namespace clot
+
+priv fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn role_label(r: Role) -> str {
+    match r {
+        .Follower => "FOLLOWER "
+        .Candidate => "CANDIDATE"
+        .Leader => "LEADER   "
+    }
+}
+
+priv fn print_cluster(sim: ClusterSim, heading: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    print_line("\n=== $heading (tick=${sim.now}) ===")?
+    let i: u64 = 0
+    while i < sim.nodes.len() {
+        let status = if !sim.alive[i] {
+            "CRASHED  "
+        } else if sim.group[i] != 0 {
+            "ISOLATED "
+        } else {
+            role_label(sim.nodes[i].role)
+        }
+        let term = sim.nodes[i].current_term
+        let log_len = sim.nodes[i].log.len()
+        let commit = sim.nodes[i].commit_index
+        let kv_len = sim.nodes[i].kv.len()
+        print_line("  node $i | $status | term=$term | log=$log_len | commit=$commit | keys=$kv_len")?
+        i += 1
+    }
+}
+
+pub fn run_demo() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, InvariantViolation } {
+    print_line("clot — Raft Consensus + Crash-Safe WAL Simulator (Blood)")?
+    print_line("Starting 5-node cluster with chaotic network (15% drops, 5% dups)...")?
+
+    let sim = ClusterSim.new(5, 2026, SimConfig.chaotic())
+    sim.step_checked(50)?
+    print_cluster(sim, "1. Initial Leader Election")?
+
+    let .Some(leader1) = sim.find_leader() else {
+        print_line("No leader elected yet.")?
+        return
+    }
+    print_line("\n-> Proposing SET cluster=clot, SET lang=blood to leader node $leader1")?
+    let _ = sim.propose_to(leader1, .Set { key: "cluster", value: "clot" })
+    let _ = sim.propose_to(leader1, .Set { key: "lang", value: "blood" })
+    sim.step_checked(40)?
+    print_cluster(sim, "2. Replicated Writes Under 15% Packet Loss")?
+
+    // Partition the leader and propose an uncommitted "ghost" write to it
+    print_line("\n-> Isolating leader node $leader1 and crashing node ${(leader1 + 1) % 5}...")?
+    sim.isolate(leader1)
+    let _ = sim.propose_to(leader1, .Set { key: "ghost", value: "should_rollback" })
+    let crashed = (leader1 + 1) % 5
+    sim.crash_node(crashed)?
+    sim.step_checked(70)?
+    print_cluster(sim, "3. Partition + Node Crash (Majority Elects New Leader)")?
+
+    // Find new majority leader and commit a new write
+    let n: u64 = 0
+    while n < 5 {
+        if n != leader1 && sim.alive[n] && sim.nodes[n].role == .Leader {
+            print_line("\n-> Proposing SET status=recovered to new leader node $n")?
+            let _ = sim.propose_to(n, .Set { key: "status", value: "recovered" })
+            break
+        }
+        n += 1
+    }
+    sim.step_checked(40)?
+
+    // Demonstrate WAL append + torn-write recovery on the crashed node's WAL before reboot
+    append_wal_entry("demo_audit.wal", WalEntry {
+        index: 1,
+        term: 1,
+        cmd: .Set { key: "audit", value: "ok" },
+    })?
+    let audit = load_and_repair_wal("demo_audit.wal")?
+    print_line("\n-> Audit WAL check: ${audit.entries.len()} valid frame(s), ${audit.discarded_bytes} torn bytes")?
+
+    // Heal partition and restart the crashed node from its persisted WAL
+    print_line("\n-> Healing partition and rebooting node $crashed from WAL...")?
+    sim.heal_all()
+    sim.restart_node(crashed)?
+    sim.config = SimConfig.clean()
+    sim.step_checked(60)?
+    print_cluster(sim, "4. Healed & Converged (All 5 Nodes Match)")?
+
+    print_line("\nFinal Replicated KV State (from node 0):")?
+    let keys = sim.nodes[0].kv.keys_sorted()
+    for k in keys {
+        let v = sim.nodes[0].kv.get_cloned(k) ?? ""
+        print_line("  $k = $v")?
+    }
+    print_line("\nStats: delivered=${sim.delivered_count} dropped=${sim.dropped_count}")?
+    print_line("Invariants: Election Safety OK | Log Matching OK | State Machine Safety OK")?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.MemFs } {
+        try {
+            run_demo()?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("clot: I/O error")
+                1u8
+            }
+            InvariantViolation.SplitBrain { term, leader_a, leader_b } => {
+                std.sys.Stdio.eprintln("INVARIANT FAILED: split-brain in term $term (nodes $leader_a vs $leader_b)")
+                2u8
+            }
+            InvariantViolation.LogMismatch { node_a, node_b, index } => {
+                std.sys.Stdio.eprintln("INVARIANT FAILED: log mismatch between $node_a and $node_b at index $index")
+                2u8
+            }
+            InvariantViolation.CommitDivergence { node_a, node_b, index } => {
+                std.sys.Stdio.eprintln("INVARIANT FAILED: commit divergence between $node_a and $node_b at index $index")
+                2u8
+            }
+        }
+    }
+}

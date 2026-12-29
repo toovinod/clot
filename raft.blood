@@ -1,0 +1,511 @@
+namespace clot
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Follower,
+    Candidate,
+    Leader,
+}
+
+@derive(Eq, Show)
+pub struct LogEntry {
+    pub index: u64,
+    pub term: u64,
+    pub cmd: Command,
+}
+
+pub fn clone_entry(e: LogEntry) -> LogEntry {
+    LogEntry {
+        index: e.index,
+        term: e.term,
+        cmd: clone_command(e.cmd),
+    }
+}
+
+pub enum Message {
+    RequestVote {
+        term: u64,
+        candidate_id: u64,
+        last_log_index: u64,
+        last_log_term: u64,
+    },
+    RequestVoteResp {
+        term: u64,
+        voter_id: u64,
+        vote_granted: bool,
+    },
+    AppendEntries {
+        term: u64,
+        leader_id: u64,
+        prev_log_index: u64,
+        prev_log_term: u64,
+        entries: Vec<LogEntry>,
+        leader_commit: u64,
+    },
+    AppendEntriesResp {
+        term: u64,
+        follower_id: u64,
+        success: bool,
+        match_index: u64,
+    },
+}
+
+pub struct Envelope {
+    pub from: u64,
+    pub to: u64,
+    pub msg: Message,
+}
+
+pub fn clone_message(m: Message) -> Message {
+    match m {
+        .RequestVote { term, candidate_id, last_log_index, last_log_term } =>
+            .RequestVote { term, candidate_id, last_log_index, last_log_term }
+        .RequestVoteResp { term, voter_id, vote_granted } =>
+            .RequestVoteResp { term, voter_id, vote_granted }
+        .AppendEntries { term, leader_id, prev_log_index, prev_log_term, entries, leader_commit } => {
+            let copied: Vec<LogEntry> = []
+            for e in entries {
+                copied.push(clone_entry(e))
+            }
+            .AppendEntries {
+                term,
+                leader_id,
+                prev_log_index,
+                prev_log_term,
+                entries: move copied,
+                leader_commit,
+            }
+        }
+        .AppendEntriesResp { term, follower_id, success, match_index } =>
+            .AppendEntriesResp { term, follower_id, success, match_index }
+    }
+}
+
+pub fn clone_envelope(env: Envelope) -> Envelope {
+    Envelope {
+        from: env.from,
+        to: env.to,
+        msg: clone_message(env.msg),
+    }
+}
+
+// A single Raft consensus node (pure deterministic state machine).
+// All network I/O flows through `step()` (inbound) and `take_outbox()` (outbound).
+pub struct RaftNode {
+    pub id: u64,
+    pub peers: Vec<u64>,
+
+    // Persistent Raft state
+    pub current_term: u64,
+    pub voted_for: Option<u64>,
+    pub log: Vec<LogEntry>,
+
+    // Volatile Raft state
+    pub role: Role,
+    pub commit_index: u64,
+    pub last_applied: u64,
+    priv votes_received: Set<u64>,
+    priv next_index: Map<u64, u64>,
+    priv match_index: Map<u64, u64>,
+
+    // Logical clocks (driven by `tick()`)
+    pub ticks_since_heard: u64,
+    pub election_timeout: u64,
+    priv heartbeat_ticks: u64,
+    pub heartbeat_interval: u64,
+
+    // Replicated state machine & outgoing RPC queue
+    pub kv: KvStore,
+    priv outbox: Vec<Envelope>,
+}
+
+pub fn RaftNode.new(id: u64, move peers: Vec<u64>, election_timeout: u64) -> RaftNode {
+    RaftNode {
+        id,
+        peers: move peers,
+        current_term: 0,
+        voted_for: .None,
+        log: [],
+        role: .Follower,
+        commit_index: 0,
+        last_applied: 0,
+        votes_received: Set.new(),
+        next_index: Map.new(),
+        match_index: Map.new(),
+        ticks_since_heard: 0,
+        election_timeout,
+        heartbeat_ticks: 0,
+        heartbeat_interval: 2,
+        kv: KvStore.new(),
+        outbox: [],
+    }
+}
+
+pub fn RaftNode.quorum(n: RaftNode) -> u64 {
+    ((n.peers.len() + 1) / 2) + 1
+}
+
+pub fn RaftNode.last_log_index(n: RaftNode) -> u64 {
+    n.log.len()
+}
+
+pub fn RaftNode.last_log_term(n: RaftNode) -> u64 {
+    if n.log.is_empty() {
+        0
+    } else {
+        n.log[n.log.len() - 1].term
+    }
+}
+
+// 1-based log lookup: index 0 has virtual term 0.
+pub fn RaftNode.term_at(n: RaftNode, index: u64) -> u64 {
+    if index == 0 || index > n.log.len() {
+        0
+    } else {
+        n.log[index - 1].term
+    }
+}
+
+pub fn RaftNode.take_outbox(mut n: RaftNode) -> Vec<Envelope> {
+    std.mem.take(mut n.outbox)
+}
+
+// Export the node's log as WAL records for disk persistence.
+pub fn RaftNode.to_wal_entries(n: RaftNode) -> Vec<WalEntry> {
+    let out: Vec<WalEntry> = []
+    for e in n.log {
+        out.push(WalEntry {
+            index: e.index,
+            term: e.term,
+            cmd: clone_command(e.cmd),
+        })
+    }
+    move out
+}
+
+// Simulate a full crash and reboot from persisted term, vote, and WAL entries.
+pub fn RaftNode.recover(
+    id: u64,
+    move peers: Vec<u64>,
+    election_timeout: u64,
+    current_term: u64,
+    voted_for: Option<u64>,
+    wal_entries: [WalEntry],
+) -> RaftNode {
+    let node = RaftNode.new(id, move peers, election_timeout)
+    node.current_term = current_term
+    node.voted_for = voted_for
+    for w in wal_entries {
+        node.log.push(LogEntry {
+            index: w.index,
+            term: w.term,
+            cmd: clone_command(w.cmd),
+        })
+    }
+    move node
+}
+
+priv fn RaftNode.step_down(mut n: RaftNode, new_term: u64) {
+    n.current_term = new_term
+    n.role = .Follower
+    n.voted_for = .None
+    n.votes_received = Set.new()
+    n.ticks_since_heard = 0
+}
+
+priv fn RaftNode.send(mut n: RaftNode, to: u64, move msg: Message) {
+    n.outbox.push(Envelope {
+        from: n.id,
+        to,
+        msg: move msg,
+    })
+}
+
+priv fn RaftNode.start_election(mut n: RaftNode) {
+    n.current_term += 1
+    n.role = .Candidate
+    n.voted_for = .Some(n.id)
+    n.votes_received = Set.new()
+    let _ = n.votes_received.insert(n.id)
+    n.ticks_since_heard = 0
+
+    let last_idx = n.last_log_index()
+    let last_term = n.last_log_term()
+    let term = n.current_term
+    let me = n.id
+
+    // Single-node cluster wins immediately
+    if n.votes_received.len() >= n.quorum() {
+        n.become_leader()
+        return
+    }
+
+    let peer_ids: Vec<u64> = []
+    for p in n.peers {
+        peer_ids.push(p)
+    }
+    for p in peer_ids {
+        n.send(p, .RequestVote {
+            term,
+            candidate_id: me,
+            last_log_index: last_idx,
+            last_log_term: last_term,
+        })
+    }
+}
+
+priv fn RaftNode.become_leader(mut n: RaftNode) {
+    n.role = .Leader
+    n.heartbeat_ticks = 0
+    n.next_index = Map.new()
+    n.match_index = Map.new()
+
+    let next_idx = n.last_log_index() + 1
+    let peer_ids: Vec<u64> = []
+    for p in n.peers {
+        peer_ids.push(p)
+    }
+    for p in peer_ids {
+        n.next_index.insert(p, next_idx)
+        n.match_index.insert(p, 0)
+    }
+    n.broadcast_append_entries()
+}
+
+priv fn RaftNode.send_append_entries_to(mut n: RaftNode, peer: u64) {
+    let next_idx = n.next_index.lookup(peer) ?? (n.last_log_index() + 1)
+    let prev_idx = if next_idx > 1 { next_idx - 1 } else { 0 }
+    let prev_term = n.term_at(prev_idx)
+
+    let batch: Vec<LogEntry> = []
+    let i = prev_idx
+    while i < n.log.len() {
+        batch.push(clone_entry(n.log[i]))
+        i += 1
+    }
+
+    n.send(peer, .AppendEntries {
+        term: n.current_term,
+        leader_id: n.id,
+        prev_log_index: prev_idx,
+        prev_log_term: prev_term,
+        entries: move batch,
+        leader_commit: n.commit_index,
+    })
+}
+
+priv fn RaftNode.broadcast_append_entries(mut n: RaftNode) {
+    let peer_ids: Vec<u64> = []
+    for p in n.peers {
+        peer_ids.push(p)
+    }
+    for p in peer_ids {
+        n.send_append_entries_to(p)
+    }
+}
+
+priv fn RaftNode.apply_committed(mut n: RaftNode) {
+    while n.last_applied < n.commit_index && n.last_applied < n.log.len() {
+        n.last_applied += 1
+        let cmd = clone_command(n.log[n.last_applied - 1].cmd)
+        n.kv.apply(cmd)
+    }
+}
+
+// Advance leader commit_index using the Raft Figure 2 safety rule:
+// only commit an index N if a quorum has match_index >= N AND log[N].term == current_term.
+priv fn RaftNode.advance_commit_index(mut n: RaftNode) {
+    if n.role != .Leader {
+        return
+    }
+    let q = n.quorum()
+    let idx = n.last_log_index()
+    while idx > n.commit_index {
+        if n.term_at(idx) == n.current_term {
+            let replicated: u64 = 1 // leader itself
+            for p in n.peers {
+                let m = n.match_index.lookup(p) ?? 0
+                if m >= idx {
+                    replicated += 1
+                }
+            }
+            if replicated >= q {
+                n.commit_index = idx
+                break
+            }
+        }
+        idx -= 1
+    }
+    n.apply_committed()
+}
+
+// Advance the node's logical clock by one tick.
+pub fn RaftNode.tick(mut n: RaftNode) {
+    if n.role == .Leader {
+        n.heartbeat_ticks += 1
+        if n.heartbeat_ticks >= n.heartbeat_interval {
+            n.heartbeat_ticks = 0
+            n.broadcast_append_entries()
+        }
+    } else {
+        n.ticks_since_heard += 1
+        if n.ticks_since_heard >= n.election_timeout {
+            n.start_election()
+        }
+    }
+}
+
+// Propose a client command to this node.
+// Returns .Some(log_index) if this node is the leader, or .None otherwise.
+pub fn RaftNode.propose(mut n: RaftNode, move cmd: Command) -> Option<u64> {
+    if n.role != .Leader {
+        return .None
+    }
+    let idx = n.last_log_index() + 1
+    n.log.push(LogEntry {
+        index: idx,
+        term: n.current_term,
+        cmd: move cmd,
+    })
+    if n.peers.is_empty() {
+        n.advance_commit_index()
+    } else {
+        n.broadcast_append_entries()
+    }
+    .Some(idx)
+}
+
+priv fn is_log_up_to_date(
+    cand_term: u64,
+    cand_index: u64,
+    my_term: u64,
+    my_index: u64,
+) -> bool {
+    cand_term > my_term || (cand_term == my_term && cand_index >= my_index)
+}
+
+// Handle one inbound Raft RPC envelope.
+pub fn RaftNode.step(mut n: RaftNode, env: Envelope) {
+    match env.msg {
+        .RequestVote { term, candidate_id, last_log_index, last_log_term } => {
+            if term > n.current_term {
+                n.step_down(term)
+            }
+            let can_vote = if n.voted_for is .Some(v) { v == candidate_id } else { true }
+            let up_to_date = is_log_up_to_date(
+                last_log_term,
+                last_log_index,
+                n.last_log_term(),
+                n.last_log_index(),
+            )
+            let grant = term >= n.current_term && can_vote && up_to_date
+            if grant {
+                n.voted_for = .Some(candidate_id)
+                n.ticks_since_heard = 0
+            }
+            n.send(env.from, .RequestVoteResp {
+                term: n.current_term,
+                voter_id: n.id,
+                vote_granted: grant,
+            })
+        }
+
+        .RequestVoteResp { term, voter_id, vote_granted } => {
+            if term > n.current_term {
+                n.step_down(term)
+                return
+            }
+            if n.role == .Candidate && term == n.current_term && vote_granted {
+                let _ = n.votes_received.insert(voter_id)
+                if n.votes_received.len() >= n.quorum() {
+                    n.become_leader()
+                }
+            }
+        }
+
+        .AppendEntries { term, leader_id: _, prev_log_index, prev_log_term, entries, leader_commit } => {
+            if term < n.current_term {
+                n.send(env.from, .AppendEntriesResp {
+                    term: n.current_term,
+                    follower_id: n.id,
+                    success: false,
+                    match_index: 0,
+                })
+                return
+            }
+            if term > n.current_term || n.role != .Follower {
+                n.step_down(term)
+            }
+            n.ticks_since_heard = 0
+
+            // Check that our log contains prev_log_index with matching term.
+            if prev_log_index > 0 {
+                if prev_log_index > n.log.len() || n.term_at(prev_log_index) != prev_log_term {
+                    n.send(env.from, .AppendEntriesResp {
+                        term: n.current_term,
+                        follower_id: n.id,
+                        success: false,
+                        match_index: n.log.len(),
+                    })
+                    return
+                }
+            }
+
+            // Reconcile incoming entries: truncate on conflict, append new entries.
+            for e in entries {
+                if e.index <= n.log.len() {
+                    if n.log[e.index - 1].term != e.term {
+                        // Truncate conflicting suffix by keeping prefix [0..e.index - 1]
+                        let kept: Vec<LogEntry> = []
+                        let k: u64 = 0
+                        while k < e.index - 1 {
+                            kept.push(clone_entry(n.log[k]))
+                            k += 1
+                        }
+                        n.log = move kept
+                        n.log.push(clone_entry(e))
+                    }
+                } else {
+                    n.log.push(clone_entry(e))
+                }
+            }
+
+            if leader_commit > n.commit_index {
+                let last = n.last_log_index()
+                n.commit_index = if leader_commit < last { leader_commit } else { last }
+                n.apply_committed()
+            }
+
+            n.send(env.from, .AppendEntriesResp {
+                term: n.current_term,
+                follower_id: n.id,
+                success: true,
+                match_index: n.last_log_index(),
+            })
+        }
+
+        .AppendEntriesResp { term, follower_id, success, match_index } => {
+            if term > n.current_term {
+                n.step_down(term)
+                return
+            }
+            if n.role != .Leader || term != n.current_term {
+                return
+            }
+            if success {
+                let prev_match = n.match_index.lookup(follower_id) ?? 0
+                if match_index > prev_match {
+                    n.match_index.insert(follower_id, match_index)
+                }
+                n.next_index.insert(follower_id, match_index + 1)
+                n.advance_commit_index()
+            } else {
+                // Back off next_index and retry immediately.
+                let cur_next = n.next_index.lookup(follower_id) ?? 1
+                let backed_off = if cur_next > 1 { cur_next - 1 } else { 1 }
+                n.next_index.insert(follower_id, backed_off)
+                n.send_append_entries_to(follower_id)
+            }
+        }
+    }
+}
